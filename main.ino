@@ -1,16 +1,11 @@
 #include <Arduino.h>
 #include <HardwareSerial.h>
 #include <time.h>
-// ================= GNSS =================
-enum GNSS_STATUS {
-  GNSS_OK,
-  GNSS_NO_FIX,
-  GNSS_ERROR
-};
+
 // ================= UART CONFIG =================
 HardwareSerial EG800K(1);
-#define EG800K_RX   16
-#define EG800K_TX   17
+#define EG800K_RX   20
+#define EG800K_TX   21
 #define EG800K_BAUD 115200
 
 // ================= SERVER CONFIG =================
@@ -20,13 +15,18 @@ uint16_t    NASA_PORT = 2593;
 // ================= MODULE DATA =================
 String imei    = "";
 String simImei = "";
-String plate   = "51A-12345";   // Biển số
+String plate   = "51A-12345";
 String hwVer   = "HW1.0";
 String fwVer   = "FW1.0";
 String code    = "CODE";
 
-uint32_t seqLogin    = 0;
+uint32_t seqLogin = 0;
 uint32_t seqTracking = 0;
+
+// ================= FLAGS =================
+bool loggedIn = false;
+uint32_t lastTracking = 0;
+uint32_t lastReconnect = 0;
 
 // ================= AT HELPER =================
 String sendAT(const String &cmd, uint32_t timeout = 1000) {
@@ -40,6 +40,7 @@ String sendAT(const String &cmd, uint32_t timeout = 1000) {
     while (EG800K.available()) {
       resp += (char)EG800K.read();
     }
+    delay(1);
   }
   resp.trim();
   if (cmd.length() > 0) {
@@ -90,8 +91,7 @@ int getCSQ() {
 }
 
 // ================= TIME =================
-// Chuẩn hóa lấy giờ GNSS định dạng yyyy-mm-dd hh:mm:ss, múi giờ UTC+7
-String convertToLocalTime(const String &hhmmss_field, const String &ddmmyy_field, int tz_offset = 7) {
+String convertToUTC7(const String &hhmmss_field, const String &ddmmyy_field) {
   int dotPos = hhmmss_field.indexOf('.');
   String hhmmss = (dotPos == -1) ? hhmmss_field : hhmmss_field.substring(0, dotPos);
   if (hhmmss.length() < 6 || ddmmyy_field.length() < 6) return "";
@@ -111,7 +111,7 @@ String convertToLocalTime(const String &hhmmss_field, const String &ddmmyy_field
   t.tm_sec = second;
   time_t epoch = mktime(&t);
   if (epoch == -1) return "";
-  epoch += tz_offset * 3600;
+  epoch += 7 * 3600;
   struct tm *local = gmtime(&epoch);
 
   char buf[25];
@@ -125,59 +125,34 @@ String convertToLocalTime(const String &hhmmss_field, const String &ddmmyy_field
   return String(buf);
 }
 
-// Hàm lấy giờ mạng, luôn trả về giờ UTC+7
-String getNetworkTimeUTC7() {
-  String resp = sendAT("AT+QLTS", 2000);
-  int idx = resp.indexOf(":");
+// ================= NETWORK TIME =================
+String getNetTime() {
+  String resp = sendAT("AT+CCLK?", 1000);
+  int idx = resp.indexOf("\"");
   if (idx == -1) return "";
-  resp = resp.substring(idx + 1);
-  int okIdx = resp.indexOf("OK");
-  if (okIdx != -1) resp.remove(okIdx);
-  resp.trim();
+  int idx2 = resp.indexOf("\"", idx + 1);
+  if (idx2 == -1) return "";
+  String tstr = resp.substring(idx + 1, idx2);
 
-  // Tìm phần chuỗi trong dấu "
-  int quoteStart = resp.indexOf("\"");
-  int quoteEnd   = resp.lastIndexOf("\"");
-  if (quoteStart != -1 && quoteEnd != -1) {
-    resp = resp.substring(quoteStart + 1, quoteEnd);
-  }
+  int yy = tstr.substring(0, 2).toInt();
+  int MM = tstr.substring(3, 5).toInt();
+  int dd = tstr.substring(6, 8).toInt();
+  int hh = tstr.substring(9, 11).toInt();
+  int mm = tstr.substring(12, 14).toInt();
+  int ss = tstr.substring(15, 17).toInt();
 
-  // Phân tách chuỗi
-  int commaPos = resp.indexOf(",");
-  if (commaPos == -1) return "";
-
-  String date = resp.substring(0, commaPos); // YYYY/MM/DD
-  String time_tz = resp.substring(commaPos + 1); // HH:MM:SS+TZ,0
-
-  int plusPos = time_tz.indexOf("+");
-  String time = (plusPos != -1) ? time_tz.substring(0, plusPos) : time_tz; // HH:MM:SS
-  String tzStr = (plusPos != -1) ? time_tz.substring(plusPos + 1, time_tz.indexOf(",", plusPos)) : "00";
-
-  int year = date.substring(0, 4).toInt();
-  int month = date.substring(5, 7).toInt();
-  int day = date.substring(8, 10).toInt();
-
-  int hour = time.substring(0, 2).toInt();
-  int minute = time.substring(3, 5).toInt();
-  int second = time.substring(6, 8).toInt();
-
-  // Tính offset giờ từ TZ (+00 = 0, +28 = 7 tiếng)
-  int tz_offset = tzStr.toInt() * 15 / 60; // đơn vị giờ
-
-  // Tạo epoch cho giờ gốc
   struct tm t = {0};
-  t.tm_year = year - 1900;
-  t.tm_mon  = month - 1;
-  t.tm_mday = day;
-  t.tm_hour = hour;
-  t.tm_min  = minute;
-  t.tm_sec  = second;
+  t.tm_year = 2000 + yy - 1900;
+  t.tm_mon  = MM - 1;
+  t.tm_mday = dd;
+  t.tm_hour = hh;
+  t.tm_min  = mm;
+  t.tm_sec  = ss;
+
   time_t epoch = mktime(&t);
   if (epoch == -1) return "";
 
-  // Đổi thành UTC+7
-  epoch += (7 - tz_offset) * 3600;
-
+  epoch += 7 * 3600; // cộng thêm 7h UTC+7
   struct tm *local = gmtime(&epoch);
 
   char buf[25];
@@ -190,6 +165,7 @@ String getNetworkTimeUTC7() {
           local->tm_sec);
   return String(buf);
 }
+
 // ================= CHECKSUM =================
 uint32_t GetChecksum(const String &data) {
   uint32_t checksum = 0;
@@ -198,24 +174,11 @@ uint32_t GetChecksum(const String &data) {
 }
 
 // ================= GNSS =================
-GNSS_STATUS getGNSS(float &lat, float &lon, int &speed, String &timeStr, int &nsat) {
-  static uint32_t lastErrorTime = 0;
-
-  if (millis() - lastErrorTime < 10000) {
-    return GNSS_NO_FIX;
-  }
-
+bool getGNSS(float &lat, float &lon, int &speed, String &timeStr, int &nsat) {
   String resp = sendAT("AT+QGPSLOC=2", 2000);
-
-  if (resp.indexOf("+CME ERROR: 516") != -1) {
-    lastErrorTime = millis();
-    return GNSS_NO_FIX;
-  }
-
-  if (resp.indexOf("+QGPSLOC:") == -1) return GNSS_ERROR;
-
+  if (resp.indexOf("+QGPSLOC:") == -1) return false;
   int idx = resp.indexOf(":");
-  if (idx == -1) return GNSS_ERROR;
+  if (idx == -1) return false;
   String data = resp.substring(idx + 1);
   data.trim();
 
@@ -227,7 +190,7 @@ GNSS_STATUS getGNSS(float &lat, float &lon, int &speed, String &timeStr, int &ns
     parts[f++] = data.substring(0, c);
     data = data.substring(c + 1);
   }
-  if (f < 11) return GNSS_ERROR;
+  if (f < 11) return false;
 
   String hhmmss = parts[0];
   lat   = parts[1].toFloat();
@@ -235,9 +198,8 @@ GNSS_STATUS getGNSS(float &lat, float &lon, int &speed, String &timeStr, int &ns
   speed = int(parts[7].toFloat());
   String ddmmyy = parts[9];
   nsat  = parts[10].toInt();
-  timeStr = convertToLocalTime(hhmmss, ddmmyy, 7); // UTC+7
-
-  return GNSS_OK;
+  timeStr = convertToUTC7(hhmmss, ddmmyy);
+  return true;
 }
 
 // ================= BUILD MESSAGES =================
@@ -251,192 +213,146 @@ String buildLoginMsg(const String &timeStr) {
   return base + "*" + String(cs) + "\r\n";
 }
 
-String buildTrackingMsg(const String &timeStr, float lat, float lon, int speed, int csq, int nsat) {
+String buildTrackingMsg(const String &timeStr, float lat, float lon, int speed, int acc, int csq, int nsat) {
   seqTracking++;
   String ts = (timeStr == "") ? "0000-00-00 00:00:00" : timeStr;
   String base = "!NASA,2," + String(seqTracking) + "," + ts + "," +
                 String(lat, 6) + "," + String(lon, 6) + "," + String(speed) +
-                ",1,20,10,100,90,12.5,3.5,50.0,30.0,36.5," +
-                String(csq) + "," + String(nsat);
+                "," + String(acc)+","+
+                String(csq) + "," + String(nsat)+",826,147,14.60,0,0,0.00,";
   uint32_t cs = GetChecksum(base);
   return base + "*" + String(cs) + "\r\n";
 }
 
-// ================= TCP =================
+// ================= TCP OVER 4G =================
 bool openTCP() {
   sendAT("AT+CFUN=1", 2000);
   sendAT("AT+CGATT=1", 3000);
   sendAT("AT+CGDCONT=1,\"IP\",\"m3-world\"", 1000);
+
   String resp = sendAT("AT+QIACT=1", 8000);
   resp = sendAT("AT+QIACT?", 2000);
-  if (resp.indexOf("\"") == -1) {
-    Serial.println("[TCP] PDP FAIL, no IP");
-    return false;
-  }
+  if (resp.indexOf("\"") == -1) return false;
+
   String cmd = "AT+QIOPEN=1,0,\"TCP\",\"" + String(NASA_HOST) + "\"," + String(NASA_PORT) + ",0,0";
   resp = sendAT(cmd, 10000);
-  if (resp.indexOf("+QIOPEN: 0,0") != -1) {
-    Serial.println("[TCP] Socket open OK");
-    return true;
-  }
-  Serial.println("[TCP] Socket open FAIL");
+  if (resp.indexOf("+QIOPEN: 0,0") != -1) return true;
   return false;
 }
 
-// Gửi dữ liệu TCP với debug lý do lỗi
-bool sendTCPdebug(const String &data) {
+bool sendTCP(const String &data) {
   int len = data.length();
   String cmd = "AT+QISEND=0," + String(len);
   String resp = sendAT(cmd, 2000);
 
   if (resp.indexOf(">") != -1) {
     EG800K.print(data);
-    Serial.println("[TCP>>] " + data);
+    Serial.println("[SEND] " + data);
+
     uint32_t t = millis();
     String ack = "";
     while (millis() - t < 5000) {
       while (EG800K.available()) ack += (char)EG800K.read();
-      if (ack.indexOf("SEND OK") != -1) {
-        Serial.println("[TCP] SEND OK");
-        return true;
-      }
-      if (ack.indexOf("SEND FAIL") != -1) {
-        Serial.println("[TCP] SEND FAIL -> socket lost?");
-        return false;
-      }
+      delay(1);
     }
-    Serial.println("[TCP] Timeout waiting SEND OK");
-    return false;
-  } else {
-    Serial.println("[TCP] Did not receive '>' prompt");
-    return false;
+    if (ack.length() > 0) {
+      Serial.println("[SERVER] " + ack);
+      return true;
+    }
   }
+  return false;
 }
 
-// Kiểm tra trạng thái socket với debug chi tiết
-int checkSocketDebug() {
-  String resp = sendAT("AT+QISTATE=1,0", 2000);
-  Serial.println("[DBG] QISTATE resp = " + resp);
-
-  if (resp.indexOf("CONNECT") != -1) {
-    Serial.println("[SOCKET] Still CONNECTED");
-    return 1;
-  } else if (resp.indexOf("CLOSED") != -1) {
-    Serial.println("[SOCKET] CLOSED by server/network");
-    return 0;
-  } else if (resp.indexOf("ERROR") != -1) {
-    Serial.println("[SOCKET] QISTATE ERROR -> PDP may lost");
-    return -1;
+// ================= LOGIN =================
+bool sendLogin() {
+  float lat = 0; float lon = 0; int speed = 0; int nsat = 0;
+  String timeStr;
+  if (getGNSS(lat, lon, speed, timeStr, nsat)) {
+    Serial.println("[TIME] Using GPS");
   } else {
-    Serial.println("[SOCKET] Unknown state");
-    return -2;
+    timeStr = getNetTime();
+    Serial.println("[TIME] Using NET");
   }
-}
-
-// ================= MODEM INIT =================
-void printModuleConfig() {
-  Serial.println("===== Module Configuration =====");
-  Serial.println("IMEI      : " + imei);
-  Serial.println("SIM ICCID : " + simImei);
-  Serial.println("Plate     : " + plate);
-  Serial.println("HW Ver    : " + hwVer);
-  Serial.println("FW Ver    : " + fwVer);
-  Serial.println("Code      : " + code);
-  Serial.println("NASA HOST : " + String(NASA_HOST));
-  Serial.println("NASA PORT : " + String(NASA_PORT));
-  Serial.println("================================");
-}
-
-void printModuleInfo() {
-  Serial.println("===== Thong tin module SIM =====");
-  Serial.println("AT+CGMM (Model)      : " + sendAT("AT+CGMM", 1000));
-  Serial.println("AT+CGMI (Manufacturer): " + sendAT("AT+CGMI", 1000));
-  Serial.println("AT+CGMR (FW Version) : " + sendAT("AT+CGMR", 1000));
-  Serial.println("AT+CGSN (IMEI)       : " + sendAT("AT+CGSN", 1000));
-  Serial.println("ATI (Overview)       : " + sendAT("ATI", 1000));
-  Serial.println("=================================");
-}
-
-void initModem() {
-  Serial.println("[MODEM] Init EG800K...");
-  sendAT("AT", 1000);
-  printModuleInfo();
-  imei    = getIMEI();
-  simImei = getICCID();
-  sendAT("AT+QGPS=1", 1000);
-  delay(2000);
-  openTCP();
-  printModuleConfig();
+  String loginMsg = buildLoginMsg(timeStr);
+  if (sendTCP(loginMsg)) {
+    loggedIn = true;
+    return true;
+  }
+  return false;
 }
 
 // ================= SETUP =================
 void setup() {
-  Serial.begin(115200);
+Serial.begin(115200);
   EG800K.begin(EG800K_BAUD, SERIAL_8N1, EG800K_RX, EG800K_TX);
-  initModem();
+
+  Serial.println("Init EG800K...");
+  sendAT("AT", 1000);
+
+  // ===== CHỜ IMEI & ICCID =====
+  while (imei == "" || simImei == "") {
+    imei    = getIMEI();
+    simImei = getICCID();
+    if (imei == "" || simImei == "") {
+      Serial.println("[INIT] Waiting for IMEI/ICCID...");
+      delay(2000);
+    }
+  }
+  Serial.println("[INIT] IMEI : " + imei);
+  Serial.println("[INIT] ICCID: " + simImei);
+
+  // ===== CHỈ SAU KHI CÓ IMEI/ICCID MỚI LÀM TIẾP =====
+  sendAT("AT+QGPS=1", 1000);  
+  delay(2000);
+
+  if (openTCP()) sendLogin();
 }
 
 // ================= LOOP =================
 void loop() {
-  static bool loginSent = false;
-  static uint32_t lastTracking = 0;
-
-  // 1. Kiểm tra watchdog reset (RDY)
-  if (EG800K.available()) {
-    String buf = EG800K.readString();
-    if (buf.indexOf("RDY") != -1) {
-      Serial.println("[WATCHDOG] Module reset -> reinit");
-      initModem();
-      loginSent = false;
-      return;
+  if (!loggedIn) {
+    if (millis() - lastReconnect > 10000) {
+      if (openTCP()) sendLogin();
+      lastReconnect = millis();
     }
+    delay(50);
+    return;
   }
 
-  // 2. Gửi login nếu chưa gửi
-  if (!loginSent) {
-    String timeStr = "";
-    float lat=0, lon=0; int speed=0, nsat=0;
-    GNSS_STATUS gpsStatus = getGNSS(lat, lon, speed, timeStr, nsat);
-    if (gpsStatus != GNSS_OK) {
-      timeStr = getNetworkTimeUTC7(); // fallback sang giờ mạng nếu không có fix, chuẩn hóa định dạng/múi giờ
-    }
-    String loginMsg = buildLoginMsg(timeStr);
-    Serial.println(loginMsg);
-    if (sendTCPdebug(loginMsg)) {
-      loginSent = true;
-    }
-    // 🔒 Chỉ khi sendTCPdebug() xong mới tiếp tục chương trình
-  }
+  // ==== Gửi tracking theo chu kỳ động ====
+  static unsigned long trackingInterval = 10000; // mặc định 10s
 
-  // 3. Định kỳ gửi tracking
-  if (millis() - lastTracking >= 10000) {
-    // Trước khi gửi -> đọc GPS
-    float lat=0, lon=0; int speed=0, nsat=0; String timeStr;
+  if (millis() - lastTracking >= trackingInterval) {
+    float lat = 0.0, lon = 0.0;
+    int speed = 0, nsat = 0, acc=28679;
+    String timeStr;
     int csq = getCSQ();
-    GNSS_STATUS gpsStatus = getGNSS(lat, lon, speed, timeStr, nsat);
 
-    if (gpsStatus != GNSS_OK) {
-      timeStr = getNetworkTimeUTC7(); // Fallback sang giờ mạng nếu GNSS chưa fix
-    }
-
-    String trackingMsg;
-    if (gpsStatus == GNSS_OK) {
-      trackingMsg = buildTrackingMsg(timeStr, lat, lon, speed, csq, nsat);
-      Serial.println(trackingMsg);
+    if (getGNSS(lat, lon, speed, timeStr, nsat)) {
+      Serial.println("[TIME] Using GPS");
     } else {
-      trackingMsg = buildTrackingMsg(timeStr, 0.0, 0.0, 0, csq, 0);
+      timeStr = getNetTime();
+      Serial.println("[TIME] Using NET");
     }
 
-    // Gửi TCP -> block đến khi xong
-    if (!sendTCPdebug(trackingMsg)) {
-      Serial.println("[ERR] Tracking send fail -> reopen TCP");
-      if (openTCP()) loginSent = false; // bắt buộc gửi lại login
+    String trackingMsg = buildTrackingMsg(timeStr, lat, lon, speed,acc, csq, nsat);
+
+    if (!sendTCP(trackingMsg)) {
+      Serial.println("[TRACKING] Send FAIL, reconnect...");
+      loggedIn = false;
+    } else {
+      Serial.println("[TRACKING] Sent OK");
     }
+
     lastTracking = millis();
+
+    // ==== Cập nhật chu kỳ theo vận tốc ====
+    if (speed > 3) {
+      trackingInterval = 10000;   // 10s
+    } else {
+      trackingInterval = 300000;  // 5 phút
+    }
   }
 
-  // 4. Sau khi TCP xong thì mới check socket (tránh chồng AT)
-  if (!checkSocketDebug()) {
-    if (openTCP()) loginSent = false;
-  }
+  delay(10);
 }
