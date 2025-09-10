@@ -4,22 +4,25 @@
 
 // ================= UART CONFIG =================
 HardwareSerial EG800K(1);
-#define EG800K_RX   20
-#define EG800K_TX   21
+#define EG800K_RX 20
+#define EG800K_TX 21
 #define EG800K_BAUD 115200
 
+// ================= GPIO CONFIG =================
+#define GPIO_RUN 3  // chân đọc trạng thái ACC
+
 // ================= SERVER CONFIG =================
-const char* NASA_HOST = "tcp.rovigps.vn";
-uint16_t    NASA_PORT = 2593;
+const char *NASA_HOST = "tcp.rovigps.vn";
+uint16_t NASA_PORT = 2593;
 
 // ================= MODULE DATA =================
-String imei    = "";
+String imei = "";
 String simImei = "";
-String plate   = "51A-12345";
-String hwVer   = "HW1.0";
-String fwVer   = "FW1.0";
-String code    = "CODE";
-
+String plate = "51A-12345";
+String hwVer = "HW1.0";
+String fwVer = "FW1.0";
+String code = "CODE";
+int reconnectFailCount = 0;
 uint32_t seqLogin = 0;
 uint32_t seqTracking = 0;
 
@@ -27,6 +30,9 @@ uint32_t seqTracking = 0;
 bool loggedIn = false;
 uint32_t lastTracking = 0;
 uint32_t lastReconnect = 0;
+
+int currentSpeed = 0;                    // tốc độ cập nhật mỗi giây
+unsigned long trackingInterval = 10000;  // mặc định 10s
 
 // ================= AT HELPER =================
 String sendAT(const String &cmd, uint32_t timeout = 1000) {
@@ -61,7 +67,8 @@ String getIMEI() {
     String line = (end == -1) ? resp.substring(start) : resp.substring(start, end);
     line.trim();
     bool allDigits = true;
-    for (int i = 0; i < line.length(); i++) if (!isDigit(line[i])) allDigits = false;
+    for (int i = 0; i < line.length(); i++)
+      if (!isDigit(line[i])) allDigits = false;
     if (allDigits && line.length() >= 14 && line.length() <= 17) return line;
     if (end == -1) break;
     start = end + 1;
@@ -102,7 +109,7 @@ String convertToUTC7(const String &hhmmss_field, const String &ddmmyy_field) {
   int month = ddmmyy_field.substring(2, 4).toInt();
   int year = 2000 + ddmmyy_field.substring(4, 6).toInt();
 
-  struct tm t = {0};
+  struct tm t = { 0 };
   t.tm_year = year - 1900;
   t.tm_mon = month - 1;
   t.tm_mday = day;
@@ -141,18 +148,18 @@ String getNetTime() {
   int mm = tstr.substring(12, 14).toInt();
   int ss = tstr.substring(15, 17).toInt();
 
-  struct tm t = {0};
+  struct tm t = { 0 };
   t.tm_year = 2000 + yy - 1900;
-  t.tm_mon  = MM - 1;
+  t.tm_mon = MM - 1;
   t.tm_mday = dd;
   t.tm_hour = hh;
-  t.tm_min  = mm;
-  t.tm_sec  = ss;
+  t.tm_min = mm;
+  t.tm_sec = ss;
 
   time_t epoch = mktime(&t);
   if (epoch == -1) return "";
 
-  epoch += 7 * 3600; // cộng thêm 7h UTC+7
+  epoch += 7 * 3600;  // cộng thêm 7h UTC+7
   struct tm *local = gmtime(&epoch);
 
   char buf[25];
@@ -186,18 +193,21 @@ bool getGNSS(float &lat, float &lon, int &speed, String &timeStr, int &nsat) {
   int f = 0;
   while (data.length() > 0 && f < 20) {
     int c = data.indexOf(',');
-    if (c == -1) { parts[f++] = data; break; }
+    if (c == -1) {
+      parts[f++] = data;
+      break;
+    }
     parts[f++] = data.substring(0, c);
     data = data.substring(c + 1);
   }
   if (f < 11) return false;
 
   String hhmmss = parts[0];
-  lat   = parts[1].toFloat();
-  lon   = parts[2].toFloat();
+  lat = parts[1].toFloat();
+  lon = parts[2].toFloat();
   speed = int(parts[7].toFloat());
   String ddmmyy = parts[9];
-  nsat  = parts[10].toInt();
+  nsat = parts[10].toInt();
   timeStr = convertToUTC7(hhmmss, ddmmyy);
   return true;
 }
@@ -206,9 +216,7 @@ bool getGNSS(float &lat, float &lon, int &speed, String &timeStr, int &nsat) {
 String buildLoginMsg(const String &timeStr) {
   seqLogin++;
   String ts = (timeStr == "") ? "0000-00-00 00:00:00" : timeStr;
-  String base = "!NASA,1," + String(seqLogin) + "," + ts + "," +
-                imei + "," + simImei + "," + plate + "," +
-                hwVer + "," + fwVer + "," + code + ",R-0.0";
+  String base = "!NASA,1," + String(seqLogin) + "," + ts + "," + imei + "," + simImei + "," + plate + "," + hwVer + "," + fwVer + "," + code + ",R-0.0";
   uint32_t cs = GetChecksum(base);
   return base + "*" + String(cs) + "\r\n";
 }
@@ -216,16 +224,14 @@ String buildLoginMsg(const String &timeStr) {
 String buildTrackingMsg(const String &timeStr, float lat, float lon, int speed, int acc, int csq, int nsat) {
   seqTracking++;
   String ts = (timeStr == "") ? "0000-00-00 00:00:00" : timeStr;
-  String base = "!NASA,2," + String(seqTracking) + "," + ts + "," +
-                String(lat, 6) + "," + String(lon, 6) + "," + String(speed) +
-                "," + String(acc)+","+
-                String(csq) + "," + String(nsat)+",826,147,14.60,0,0,0.00,";
+  String base = "!NASA,2," + String(seqTracking) + "," + ts + "," + String(lat, 6) + "," + String(lon, 6) + "," + String(speed) + "," + String(acc) + "," + String(csq) + "," + String(nsat) + ",826,147,14.60,0,0,0.00,";
   uint32_t cs = GetChecksum(base);
   return base + "*" + String(cs) + "\r\n";
 }
 
 // ================= TCP OVER 4G =================
 bool openTCP() {
+  sendAT("AT+QICLOSE=0", 1000);  // đóng socket trước
   sendAT("AT+CFUN=1", 2000);
   sendAT("AT+CGATT=1", 3000);
   sendAT("AT+CGDCONT=1,\"IP\",\"m3-world\"", 1000);
@@ -265,7 +271,10 @@ bool sendTCP(const String &data) {
 
 // ================= LOGIN =================
 bool sendLogin() {
-  float lat = 0; float lon = 0; int speed = 0; int nsat = 0;
+  float lat = 0;
+  float lon = 0;
+  int speed = 0;
+  int nsat = 0;
   String timeStr;
   if (getGNSS(lat, lon, speed, timeStr, nsat)) {
     Serial.println("[TIME] Using GPS");
@@ -283,15 +292,16 @@ bool sendLogin() {
 
 // ================= SETUP =================
 void setup() {
-Serial.begin(115200);
+  Serial.begin(115200);
   EG800K.begin(EG800K_BAUD, SERIAL_8N1, EG800K_RX, EG800K_TX);
+  pinMode(GPIO_RUN, INPUT);
 
   Serial.println("Init EG800K...");
   sendAT("AT", 1000);
 
-  // ===== CHỜ IMEI & ICCID =====
+  // Chờ IMEI & ICCID
   while (imei == "" || simImei == "") {
-    imei    = getIMEI();
+    imei = getIMEI();
     simImei = getICCID();
     if (imei == "" || simImei == "") {
       Serial.println("[INIT] Waiting for IMEI/ICCID...");
@@ -301,41 +311,118 @@ Serial.begin(115200);
   Serial.println("[INIT] IMEI : " + imei);
   Serial.println("[INIT] ICCID: " + simImei);
 
-  // ===== CHỈ SAU KHI CÓ IMEI/ICCID MỚI LÀM TIẾP =====
-  sendAT("AT+QGPS=1", 1000);  
+  sendAT("AT+QGPS=1", 1000);
   delay(2000);
 
-  if (openTCP()) sendLogin();
-}
-
-// ================= LOOP =================
-void loop() {
-  if (!loggedIn) {
-    if (millis() - lastReconnect > 10000) {
-      if (openTCP()) sendLogin();
-      lastReconnect = millis();
-    }
-    delay(50);
-    return;
-  }
-
-  // ==== Gửi tracking theo chu kỳ động ====
-  static unsigned long trackingInterval = 10000; // mặc định 10s
-
-  if (millis() - lastTracking >= trackingInterval) {
+  if (openTCP() && sendLogin()) {
+    // ==== Gửi ngay bản tin số 2 sau login ====
     float lat = 0.0, lon = 0.0;
-    int speed = 0, nsat = 0, acc=28679;
+    int nsat = 0;
     String timeStr;
     int csq = getCSQ();
 
-    if (getGNSS(lat, lon, speed, timeStr, nsat)) {
+    if (getGNSS(lat, lon, currentSpeed, timeStr, nsat)) {
       Serial.println("[TIME] Using GPS");
     } else {
       timeStr = getNetTime();
       Serial.println("[TIME] Using NET");
     }
 
-    String trackingMsg = buildTrackingMsg(timeStr, lat, lon, speed,acc, csq, nsat);
+    int acc = (digitalRead(GPIO_RUN) == HIGH) ? 28679 : 28707;
+    String trackingMsg = buildTrackingMsg(timeStr, lat, lon, currentSpeed, acc, csq, nsat);
+
+    if (sendTCP(trackingMsg)) {
+      Serial.println("[INIT] First tracking sent OK");
+    } else {
+      Serial.println("[INIT] First tracking FAIL");
+    }
+
+    // ==== Xác định chu kỳ ban đầu sau khi đã gửi tracking ====
+    bool accState = (digitalRead(GPIO_RUN) == HIGH);
+    bool fastMode = (currentSpeed > 3 || accState);
+    if (fastMode) {
+      trackingInterval = 10000;
+      Serial.println("[INIT] Start in FAST mode (10s)");
+    } else {
+      trackingInterval = 300000;
+      Serial.println("[INIT] Start in SLOW mode (5min)");
+    }
+
+    lastTracking = millis();  // đánh dấu lần gửi gần nhất
+  }
+}
+
+// ================= LOOP =================
+void loop() {
+  if (!loggedIn) {
+    if (millis() - lastReconnect > 10000) {
+      if (openTCP() && sendLogin()) {
+        reconnectFailCount = 0;  // reset lại nếu thành công
+      } else {
+        reconnectFailCount++;
+        Serial.println("[RECONNECT] Fail count = " + String(reconnectFailCount));
+        if (reconnectFailCount >= 5) {
+          Serial.println("[SYSTEM] Too many reconnect fails. Resetting module and ESP32...");
+          sendAT("AT+CFUN=1,1", 2000);  // reset module 4G
+          delay(5000);
+          ESP.restart();  // reset ESP32
+        }
+      }
+      lastReconnect = millis();
+    }
+    delay(50);
+    return;
+  }
+
+  // ==== Cập nhật GPS mỗi giây để lấy tốc độ ====
+  static unsigned long lastGPSUpdate = 0;
+  if (millis() - lastGPSUpdate >= 1000) {
+    float lat, lon;
+    int nsat;
+    String t;
+    if (getGNSS(lat, lon, currentSpeed, t, nsat)) {
+      // cập nhật currentSpeed liên tục
+    }
+    lastGPSUpdate = millis();
+  }
+
+  // ==== Kiểm tra trạng thái hiện tại (speed + ACC) ====
+  static bool prevFastMode = false;
+  bool accState = (digitalRead(GPIO_RUN) == HIGH);
+  bool fastMode = (currentSpeed > 3 || accState);
+
+  // Nếu trạng thái thay đổi → đổi chu kỳ ngay và ép gửi bản tin
+  if (fastMode != prevFastMode) {
+    if (fastMode) {
+      trackingInterval = 10000;
+      Serial.println("[CYCLE] Change to FAST (10s)");
+    } else {
+      trackingInterval = 600000;
+      Serial.println("[CYCLE] Change to SLOW (10min)");
+    }
+    lastTracking = 0;  // ép gửi ngay
+    prevFastMode = fastMode;
+    Serial.print("tốc độ truyền:");
+    Serial.println(trackingInterval);
+  }
+
+
+  // ==== Gửi tracking theo chu kỳ ====
+  if (millis() - lastTracking >= trackingInterval) {
+    float lat = 0.0, lon = 0.0;
+    int nsat = 0;
+    String timeStr;
+    int csq = getCSQ();
+
+    if (getGNSS(lat, lon, currentSpeed, timeStr, nsat)) {
+      Serial.println("[TIME] Using GPS");
+    } else {
+      timeStr = getNetTime();
+      Serial.println("[TIME] Using NET");
+    }
+
+    int acc = accState ? 28679 : 28707;
+    String trackingMsg = buildTrackingMsg(timeStr, lat, lon, currentSpeed, acc, csq, nsat);
 
     if (!sendTCP(trackingMsg)) {
       Serial.println("[TRACKING] Send FAIL, reconnect...");
@@ -345,13 +432,6 @@ void loop() {
     }
 
     lastTracking = millis();
-
-    // ==== Cập nhật chu kỳ theo vận tốc ====
-    if (speed > 3) {
-      trackingInterval = 10000;   // 10s
-    } else {
-      trackingInterval = 300000;  // 5 phút
-    }
   }
 
   delay(10);
