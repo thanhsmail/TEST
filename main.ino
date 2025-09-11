@@ -397,8 +397,8 @@ void loop() {
       trackingInterval = 10000;
       Serial.println("[CYCLE] Change to FAST (10s)");
     } else {
-      trackingInterval = 600000;
-      Serial.println("[CYCLE] Change to SLOW (10min)");
+      trackingInterval = 300000;
+      Serial.println("[CYCLE] Change to SLOW (5min)");
     }
     lastTracking = 0;  // ép gửi ngay
     prevFastMode = fastMode;
