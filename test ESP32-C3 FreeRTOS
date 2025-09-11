@@ -1,0 +1,622 @@
+/* ESP32-C3 FreeRTOS Program - GPS / 4G EG800K - Tasked version
+   - GPS đọc trong gpsTask (mỗi 1s) cập nhật lastLat/lastLon/lastTime/lastNsat/lastSpeed
+   - tcpTask quản lý connect/login/reconnect và gửi tracking
+   - ledTask độc lập: sáng liên tục khi disconnected, nháy 5s khi connected
+   - Nếu reconnect fail >= 5 => reset module 4G và ESP.restart()
+   - Reconnect thử lại sau mỗi 3 phút (180000 ms)
+   - Tracking: 10s khi fast (speed>3 hoặc ACC=ON), 5 phút khi slow (speed<=3 và ACC=OFF)
+   - Nếu ACC hoặc speed thay đổi => gửi tracking ngay
+*/
+
+#include <Arduino.h>
+#include <HardwareSerial.h>
+#include <time.h>
+
+// ================= UART CONFIG =================
+HardwareSerial EG800K(1);
+#define EG800K_RX   20
+#define EG800K_TX   21
+#define EG800K_BAUD 115200
+
+// ================= GPIO CONFIG =================
+#define GPIO_RUN 3  // chân đọc trạng thái ACC (HIGH = ACC ON)
+#define LED_PIN 8
+
+// ================= SERVER CONFIG =================
+const char *NASA_HOST = "tcp.rovigps.vn";
+uint16_t NASA_PORT = 2593;
+
+// ================= MODULE DATA =================
+String imei = "";
+String simImei = "";
+String plate = "51A-12345";
+String hwVer = "HW1.0";
+String fwVer = "FW1.0";
+String code = "CODE";
+
+// ================= SHARED STATE (protected by mutex) =================
+float lastLat = 0.0;
+float lastLon = 0.0;
+String lastTimeStr = "";   // UTC+7 formatted "YYYY-MM-DD hh:mm:ss"
+int lastNsat = 0;
+int lastSpeed = 0;        // km/h, updated by gpsTask
+bool lastAccState = false;
+
+bool loggedIn = false;
+uint32_t seqLogin = 0;
+uint32_t seqTracking = 0;
+
+int reconnectFailCount = 0;
+unsigned long lastReconnectAttempt = 0;
+
+// Tracking intervals (ms)
+const uint32_t TRACK_FAST_MS = 10000;   // 10s
+const uint32_t TRACK_SLOW_MS = 300000;  // 5min
+
+// Reconnect interval after a failed cycle
+const uint32_t RECONNECT_TRY_INTERVAL_MS = 180000; // 3 minutes
+
+// Mutex for UART + shared variables
+SemaphoreHandle_t uartMutex;
+SemaphoreHandle_t dataMutex;
+
+// Helper: thread-safe AT send (reads response)
+String sendAT_locked(const String &cmd, uint32_t timeout = 1000) {
+  String resp = "";
+  if (!xSemaphoreTake(uartMutex, pdMS_TO_TICKS(2000))) {
+    return resp;
+  }
+  // flush serial read buffer
+  while (EG800K.available()) EG800K.read();
+  if (cmd.length() > 0) {
+    EG800K.println(cmd);
+  }
+  uint32_t t = millis();
+  while (millis() - t < timeout) {
+    while (EG800K.available()) {
+      resp += (char)EG800K.read();
+    }
+    delay(1);
+  }
+  resp.trim();
+  if (cmd.length() > 0) {
+    Serial.println("[AT>>] " + cmd);
+    Serial.println("[AT<<] " + resp);
+  }
+  xSemaphoreGive(uartMutex);
+  return resp;
+}
+
+// Non-locking wrapper (keeps naming compatibility)
+String sendAT(const String &cmd, uint32_t timeout = 1000) {
+  return sendAT_locked(cmd, timeout);
+}
+
+// ================= INFO FUNCTIONS =================
+String getIMEI() {
+  String resp = sendAT("AT+CGSN", 1000);
+  resp.replace("\r", "\n");
+  resp.trim();
+  int start = 0;
+  while (true) {
+    int end = resp.indexOf('\n', start);
+    String line = (end == -1) ? resp.substring(start) : resp.substring(start, end);
+    line.trim();
+    bool allDigits = true;
+    for (int i = 0; i < line.length(); i++)
+      if (!isDigit(line[i])) allDigits = false;
+    if (allDigits && line.length() >= 14 && line.length() <= 17) return line;
+    if (end == -1) break;
+    start = end + 1;
+  }
+  return "";
+}
+
+String getICCID() {
+  String resp = sendAT("AT+QCCID", 1000);
+  int idx = resp.indexOf(":");
+  if (idx != -1) resp = resp.substring(idx + 1);
+  int okIdx = resp.indexOf("OK");
+  if (okIdx != -1) resp.remove(okIdx);
+  resp.trim();
+  return resp;
+}
+
+int getCSQ() {
+  String resp = sendAT("AT+CSQ", 1000);
+  int idx = resp.indexOf(":");
+  if (idx == -1) return -1;
+  resp = resp.substring(idx + 1);
+  resp.trim();
+  int comma = resp.indexOf(",");
+  if (comma != -1) resp = resp.substring(0, comma);
+  return resp.toInt();
+}
+
+// ================= TIME =================
+String convertToUTC7(const String &hhmmss_field, const String &ddmmyy_field) {
+  int dotPos = hhmmss_field.indexOf('.');
+  String hhmmss = (dotPos == -1) ? hhmmss_field : hhmmss_field.substring(0, dotPos);
+  if (hhmmss.length() < 6 || ddmmyy_field.length() < 6) return "";
+  int hour = hhmmss.substring(0, 2).toInt();
+  int minute = hhmmss.substring(2, 4).toInt();
+  int second = hhmmss.substring(4, 6).toInt();
+  int day = ddmmyy_field.substring(0, 2).toInt();
+  int month = ddmmyy_field.substring(2, 4).toInt();
+  int year = 2000 + ddmmyy_field.substring(4, 6).toInt();
+
+  struct tm t = { 0 };
+  t.tm_year = year - 1900;
+  t.tm_mon = month - 1;
+  t.tm_mday = day;
+  t.tm_hour = hour;
+  t.tm_min = minute;
+  t.tm_sec = second;
+  time_t epoch = mktime(&t);
+  if (epoch == -1) return "";
+  epoch += 7 * 3600;
+  struct tm *local = gmtime(&epoch);
+
+  char buf[25];
+  sprintf(buf, "%04d-%02d-%02d %02d:%02d:%02d",
+          local->tm_year + 1900,
+          local->tm_mon + 1,
+          local->tm_mday,
+          local->tm_hour,
+          local->tm_min,
+          local->tm_sec);
+  return String(buf);
+}
+
+String getNetTime() {
+  String resp = sendAT("AT+CCLK?", 1000);
+  int idx = resp.indexOf("\"");
+  if (idx == -1) return "";
+  int idx2 = resp.indexOf("\"", idx + 1);
+  if (idx2 == -1) return "";
+  String tstr = resp.substring(idx + 1, idx2);
+
+  if (tstr.length() < 17) return "";
+
+  int yy = tstr.substring(0, 2).toInt();
+  int MM = tstr.substring(3, 5).toInt();
+  int dd = tstr.substring(6, 8).toInt();
+  int hh = tstr.substring(9, 11).toInt();
+  int mm = tstr.substring(12, 14).toInt();
+  int ss = tstr.substring(15, 17).toInt();
+
+  struct tm t = { 0 };
+  t.tm_year = 2000 + yy - 1900;
+  t.tm_mon = MM - 1;
+  t.tm_mday = dd;
+  t.tm_hour = hh;
+  t.tm_min = mm;
+  t.tm_sec = ss;
+
+  time_t epoch = mktime(&t);
+  if (epoch == -1) return "";
+
+  epoch += 7 * 3600;  // cộng thêm 7h UTC+7
+  struct tm *local = gmtime(&epoch);
+
+  char buf[25];
+  sprintf(buf, "%04d-%02d-%02d %02d:%02d:%02d",
+          local->tm_year + 1900,
+          local->tm_mon + 1,
+          local->tm_mday,
+          local->tm_hour,
+          local->tm_min,
+          local->tm_sec);
+  return String(buf);
+}
+
+// ================= CHECKSUM =================
+uint32_t GetChecksum(const String &data) {
+  uint32_t checksum = 0;
+  for (int i = 0; i < data.length(); i++) checksum += (uint8_t)data[i];
+  return checksum;
+}
+
+// ================= GNSS parsing =================
+bool parseQGPSLOC(const String &resp, float &lat, float &lon, int &speed, String &timeStr, int &nsat) {
+  if (resp.indexOf("+QGPSLOC:") == -1) return false;
+  int idx = resp.indexOf(":");
+  if (idx == -1) return false;
+  String data = resp.substring(idx + 1);
+  data.trim();
+
+  String parts[20];
+  int f = 0;
+  while (data.length() > 0 && f < 20) {
+    int c = data.indexOf(',');
+    if (c == -1) {
+      parts[f++] = data;
+      break;
+    }
+    parts[f++] = data.substring(0, c);
+    data = data.substring(c + 1);
+  }
+  if (f < 11) return false;
+
+  String hhmmss = parts[0];
+  lat = parts[1].toFloat();
+  lon = parts[2].toFloat();
+  speed = int(parts[7].toFloat());
+  String ddmmyy = parts[9];
+  nsat = parts[10].toInt();
+  timeStr = convertToUTC7(hhmmss, ddmmyy);
+  return true;
+}
+
+// Try get GNSS, returns true if fix and fills outputs
+bool getGNSS(float &lat, float &lon, int &speed, String &timeStr, int &nsat) {
+  String resp = sendAT("AT+QGPSLOC=2", 2000);
+  return parseQGPSLOC(resp, lat, lon, speed, timeStr, nsat);
+}
+
+// ================= BUILD MESSAGES =================
+String buildLoginMsg(const String &timeStr) {
+  seqLogin++;
+  String ts = (timeStr == "") ? "0000-00-00 00:00:00" : timeStr;
+  String base = "!NASA,1," + String(seqLogin) + "," + ts + "," + imei + "," + simImei + "," + plate + "," + hwVer + "," + fwVer + "," + code + ",R-0.0";
+  uint32_t cs = GetChecksum(base);
+  return base + "*" + String(cs) + "\r\n";
+}
+
+String buildTrackingMsg(const String &timeStr, float lat, float lon, int speed, int acc, int csq, int nsat) {
+  seqTracking++;
+  String ts = (timeStr == "") ? "0000-00-00 00:00:00" : timeStr;
+  // message fields kept similar structure to original
+  String base = "!NASA,2," + String(seqTracking) + "," + ts + "," + String(lat, 6) + "," + String(lon, 6) + "," + String(speed) + "," + String(acc) + "," + String(csq) + "," + String(nsat) + ",826,147,14.60,0,0,0.00,";
+  uint32_t cs = GetChecksum(base);
+  return base + "*" + String(cs) + "\r\n";
+}
+
+// ================= TCP OVER 4G =================
+// openTCP tries to bring up PDP and open TCP socket 0
+bool openTCP() {
+  // lock UART while performing sequence
+  if (!xSemaphoreTake(uartMutex, pdMS_TO_TICKS(5000))) return false;
+
+  // close previous
+  EG800K.println("AT+QICLOSE=0");
+  delay(200);
+  EG800K.println("AT+CFUN=1");
+  delay(500);
+  EG800K.println("AT+CGATT=1");
+  delay(500);
+  EG800K.println("AT+CGDCONT=1,\"IP\",\"m3-world\"");
+  delay(200);
+
+  EG800K.println("AT+QIACT=1");
+  uint32_t t0 = millis();
+  String resp = "";
+  while (millis() - t0 < 8000) {
+    while (EG800K.available()) resp += (char)EG800K.read();
+    delay(1);
+  }
+  // query
+  EG800K.println("AT+QIACT?");
+  t0 = millis();
+  while (millis() - t0 < 2000) {
+    while (EG800K.available()) resp += (char)EG800K.read();
+    delay(1);
+  }
+
+  // open socket
+  String cmd = "AT+QIOPEN=1,0,\"TCP\",\"" + String(NASA_HOST) + "\"," + String(NASA_PORT) + ",0,0";
+  EG800K.println(cmd);
+  t0 = millis();
+  resp = "";
+  while (millis() - t0 < 10000) {
+    while (EG800K.available()) resp += (char)EG800K.read();
+    if (resp.indexOf("+QIOPEN: 0,0") != -1) break;
+    delay(1);
+  }
+  xSemaphoreGive(uartMutex);
+
+  if (resp.indexOf("+QIOPEN: 0,0") != -1) return true;
+  return false;
+}
+
+// sendTCP: send data on socket 0
+bool sendTCP(const String &data) {
+  if (!xSemaphoreTake(uartMutex, pdMS_TO_TICKS(2000))) return false;
+
+  int len = data.length();
+  String cmd = "AT+QISEND=0," + String(len);
+  EG800K.println(cmd);
+
+  // wait for '>' prompt (<=2s)
+  uint32_t t = millis();
+  String resp = "";
+  bool gotPrompt = false;
+  while (millis() - t < 2000) {
+    while (EG800K.available()) {
+      char c = (char)EG800K.read();
+      resp += c;
+      if (c == '>') { gotPrompt = true; break; }
+    }
+    if (gotPrompt) break;
+    delay(1);
+  }
+
+  if (!gotPrompt) {
+    Serial.println("[QISEND] no prompt: " + resp);
+    xSemaphoreGive(uartMutex);
+    return false;
+  }
+
+  // write data
+  EG800K.print(data);
+  Serial.println("[SEND] " + data);
+
+  // wait for server ack or +QIURC or send result (up to 5s)
+  t = millis();
+  String ack = "";
+  while (millis() - t < 5000) {
+    while (EG800K.available()) ack += (char)EG800K.read();
+    delay(1);
+  }
+
+  Serial.println("[SERVER] " + ack);
+  xSemaphoreGive(uartMutex);
+
+  // crude success detection: server responded or module returned SEND OK
+  if (ack.indexOf("SEND OK") != -1 || ack.length() > 0) return true;
+  return false;
+}
+
+// ================= Tasks =================
+
+// gpsTask: read GNSS every 1s and update shared variables
+void gpsTask(void *pvParameters) {
+  (void) pvParameters;
+  for (;;) {
+    float lat=0, lon=0;
+    int speed=0, nsat=0;
+    String tstr="";
+    if (getGNSS(lat, lon, speed, tstr, nsat)) {
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200))) {
+        lastLat = lat;
+        lastLon = lon;
+        lastSpeed = speed;
+        lastNsat = nsat;
+        if (tstr.length() > 0) lastTimeStr = tstr;
+        xSemaphoreGive(dataMutex);
+      }
+      //Serial.println("[GPS] fix: " + String(lat,6) + "," + String(lon,6) + " spd=" + String(speed) + " t=" + tstr);
+    }
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+// tcpTask: manage connection, login, tracking send
+void tcpTask(void *pvParameters) {
+  (void) pvParameters;
+
+  unsigned long lastTrackingSent = 0;
+  uint32_t currentTrackingInterval = TRACK_SLOW_MS;
+
+  // keep copies of previous state to detect changes
+  int prevSpeed = -1;
+  bool prevAccState = false;
+
+  for (;;) {
+    if (!loggedIn) {
+      // If last attempt was recent, wait until RECONNECT_TRY_INTERVAL_MS elapsed
+      if (millis() - lastReconnectAttempt < RECONNECT_TRY_INTERVAL_MS && reconnectFailCount > 0) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        continue;
+      }
+
+      Serial.println("[TCP] Trying openTCP...");
+      lastReconnectAttempt = millis();
+      bool ok = openTCP();
+      if (!ok) {
+        reconnectFailCount++;
+        Serial.println("[TCP] openTCP fail, count=" + String(reconnectFailCount));
+        if (reconnectFailCount >= 5) {
+          Serial.println("[SYSTEM] Too many reconnect fails. Resetting module then ESP...");
+          sendAT("AT+CFUN=1,1", 2000); // reset module 4G
+          delay(5000);
+          ESP.restart();
+        }
+        // wait and retry on next loop (retry interval handled at top)
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        continue;
+      }
+
+      Serial.println("[TCP] openTCP OK; sending login...");
+      // prepare time: prefer GPS time
+      String timestr = "";
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200))) {
+        timestr = lastTimeStr;
+        xSemaphoreGive(dataMutex);
+      }
+      if (timestr == "") timestr = getNetTime();
+
+      String loginMsg = buildLoginMsg(timestr);
+      if (sendTCP(loginMsg)) {
+        loggedIn = true;
+        reconnectFailCount = 0;
+        Serial.println("[TCP] Login success");
+        // after login, send tracking immediately
+        // prepare tracking payload (use latest shared data)
+        float lat=0, lon=0;
+        int speed=0, nsat=0, csq=0;
+        String tstr="";
+        if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200))) {
+          lat = lastLat; lon = lastLon; speed = lastSpeed; nsat = lastNsat; tstr = lastTimeStr;
+          xSemaphoreGive(dataMutex);
+        }
+        if (tstr == "") tstr = getNetTime();
+        csq = getCSQ();
+        int accVal = digitalRead(GPIO_RUN) ? 28679 : 28707;
+        String track = buildTrackingMsg(tstr, lat, lon, speed, accVal, csq, nsat);
+        if (sendTCP(track)) {
+          Serial.println("[TCP] Initial tracking sent OK");
+          lastTrackingSent = millis();
+        } else {
+          Serial.println("[TCP] Initial tracking send FAILED (will mark disconnected)");
+          loggedIn = false;
+        }
+
+        // set initial tracking interval based on speed/acc
+        bool accState = digitalRead(GPIO_RUN) == HIGH;
+        bool fastMode = (speed > 3 || accState);
+        currentTrackingInterval = fastMode ? TRACK_FAST_MS : TRACK_SLOW_MS;
+        prevSpeed = speed;
+        prevAccState = accState;
+      } else {
+        reconnectFailCount++;
+        Serial.println("[TCP] Login failed, count=" + String(reconnectFailCount));
+        if (reconnectFailCount >= 5) {
+          Serial.println("[SYSTEM] Too many reconnect fails. Resetting module then ESP...");
+          sendAT("AT+CFUN=1,1", 2000); // reset module 4G
+          delay(5000);
+          ESP.restart();
+        }
+        // wait before next reconnect attempt
+      }
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    } // end if !loggedIn
+
+    // loggedIn == true: manage periodic tracking and immediate sends on changes
+    int speed = 0;
+    bool accState = digitalRead(GPIO_RUN) == HIGH;
+
+    if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200))) {
+      speed = lastSpeed;
+      xSemaphoreGive(dataMutex);
+    }
+
+    bool fastMode = (speed > 3 || accState);
+    uint32_t desiredInterval = fastMode ? TRACK_FAST_MS : TRACK_SLOW_MS;
+    if (desiredInterval != currentTrackingInterval) {
+      currentTrackingInterval = desiredInterval;
+      // Force immediate send on mode change
+      lastTrackingSent = 0;
+      Serial.println("[TCP] Mode changed => new interval " + String(currentTrackingInterval) + " ms");
+    }
+
+    // immediate send if speed or acc changed
+    bool immediateSend = false;
+    if (speed != prevSpeed) {
+      immediateSend = true;
+      Serial.println("[TCP] Speed changed: prev=" + String(prevSpeed) + " now=" + String(speed));
+      prevSpeed = speed;
+    }
+    if (accState != prevAccState) {
+      immediateSend = true;
+      Serial.println("[TCP] ACC changed: prev=" + String(prevAccState) + " now=" + String(accState));
+      prevAccState = accState;
+    }
+
+    if (immediateSend || (millis() - lastTrackingSent >= currentTrackingInterval)) {
+      // assemble tracking using latest available GNSS or fallback to net time with lat/lon=0
+      float lat=0, lon=0;
+      int nsat=0, csq=0;
+      String tstr="";
+      bool haveFix = false;
+
+      // try GNSS (use shared cached latest)
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200))) {
+        lat = lastLat; lon = lastLon; nsat = lastNsat; tstr = lastTimeStr;
+        xSemaphoreGive(dataMutex);
+        if (tstr.length() > 0) haveFix = (lat != 0.0 || lon != 0.0);
+      }
+
+      if (!haveFix) {
+        // fallback to network time, lat/lon remain 0
+        tstr = getNetTime();
+      }
+
+      csq = getCSQ();
+      int accVal = accState ? 28679 : 28707;
+      String track = buildTrackingMsg(tstr, lat, lon, speed, accVal, csq, nsat);
+      if (!sendTCP(track)) {
+        Serial.println("[TCP] Tracking send FAILED -> mark disconnected");
+        loggedIn = false;
+        // leave reconnectFailCount as is; next loop will attempt reconnect according to rule
+      } else {
+        Serial.println("[TCP] Tracking sent OK");
+        lastTrackingSent = millis();
+      }
+    } // end send
+
+    vTaskDelay(pdMS_TO_TICKS(200)); // small delay to yield
+  }
+}
+
+// ledTask: show connection status
+void ledTask(void *pvParameters) {
+  (void) pvParameters;
+  unsigned long lastBlink = 0;
+  bool ledState = LOW;
+  for (;;) {
+    if (!loggedIn) {
+      // disconnected -> LED ON continuously
+      digitalWrite(LED_PIN, HIGH);
+      ledState = HIGH;
+      vTaskDelay(pdMS_TO_TICKS(500));
+    } else {
+      // connected -> blink every 5 seconds (toggle)
+      if (millis() - lastBlink >= 500) {
+        ledState = !ledState;
+        digitalWrite(LED_PIN, ledState);
+        lastBlink = millis();
+      }
+      vTaskDelay(pdMS_TO_TICKS(200));
+    }
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  pinMode(GPIO_RUN, INPUT);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  // create mutexes
+  uartMutex = xSemaphoreCreateMutex();
+  dataMutex = xSemaphoreCreateMutex();
+
+  // init UART
+  EG800K.begin(EG800K_BAUD, SERIAL_8N1, EG800K_RX, EG800K_TX);
+  delay(200);
+  sendAT("AT", 1000);
+
+  // Wait for IMEI & ICCID (non-blocking-ish)
+  unsigned long startWait = millis();
+  while ((imei == "" || simImei == "") && millis() - startWait < 15000) {
+    if (imei == "") imei = getIMEI();
+    if (simImei == "") simImei = getICCID();
+    if (imei == "" || simImei == "") {
+      Serial.println("[INIT] Waiting for IMEI/ICCID...");
+      delay(1000);
+    }
+  }
+  Serial.println("[INIT] IMEI : " + imei);
+  Serial.println("[INIT] ICCID: " + simImei);
+
+  // enable GNSS
+  sendAT("AT+QGPS=1", 1000);
+  delay(2000);
+
+  // create tasks
+  xTaskCreatePinnedToCore(gpsTask, "gpsTask", 4096, NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(tcpTask, "tcpTask", 8192, NULL, 3, NULL, 0);
+  xTaskCreatePinnedToCore(ledTask, "ledTask", 2048, NULL, 1, NULL, 0);
+
+  Serial.println("[SETUP] tasks started");
+}
+
+// ================= LOOP (unused) =================
+void loop() {
+  // empty: everything done in tasks
+  vTaskDelay(pdMS_TO_TICKS(1000));
+}
