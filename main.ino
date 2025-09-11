@@ -7,6 +7,7 @@ HardwareSerial EG800K(1);
 #define EG800K_RX 20
 #define EG800K_TX 21
 #define EG800K_BAUD 115200
+#define LED_PIN 8
 
 // ================= GPIO CONFIG =================
 #define GPIO_RUN 3  // chân đọc trạng thái ACC
@@ -320,6 +321,8 @@ void setup() {
     int nsat = 0;
     String timeStr;
     int csq = getCSQ();
+    pinMode(LED_PIN, OUTPUT);
+    digitalWrite(LED_PIN, LOW);
 
     if (getGNSS(lat, lon, currentSpeed, timeStr, nsat)) {
       Serial.println("[TIME] Using GPS");
@@ -397,8 +400,8 @@ void loop() {
       trackingInterval = 10000;
       Serial.println("[CYCLE] Change to FAST (10s)");
     } else {
-      trackingInterval = 300000;
-      Serial.println("[CYCLE] Change to SLOW (5min)");
+      trackingInterval = 600000;
+      Serial.println("[CYCLE] Change to SLOW (10min)");
     }
     lastTracking = 0;  // ép gửi ngay
     prevFastMode = fastMode;
@@ -433,6 +436,17 @@ void loop() {
 
     lastTracking = millis();
   }
-
+  // ==== LED trạng thái kết nối ====
+  static unsigned long lastBlink = 0;
+  if (!loggedIn) {
+    // Mất kết nối → LED sáng liên tục
+    digitalWrite(LED_PIN, HIGH);
+  } else {
+    // Có kết nối → LED nhấp nháy mỗi 5 giây
+    if (millis() - lastBlink >= 5000) {
+      digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+      lastBlink = millis();
+    }
+  }
   delay(10);
 }
